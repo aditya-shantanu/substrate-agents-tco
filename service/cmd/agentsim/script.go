@@ -29,7 +29,7 @@ import (
 	"time"
 
 	"github.com/adityashantanu/substrate-agents-tco/service/internal/agentscript"
-	"github.com/agent-substrate/substrate/pkg/proto/ateapipb"
+	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -125,17 +125,9 @@ func (s *sim) loadScript(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("GetActorTemplate %s/%s: %w", s.cfg.tmplAtespace, s.cfg.tmpl, err)
 	}
-	limit, found := int64(0), false
-	for _, l := range tmpl.GetResources().GetLimits() {
-		if l.GetName() != "memory" {
-			continue
-		}
-		n, err := agentscript.ParseSize(l.GetQuantity())
-		if err != nil {
-			return fmt.Errorf("template %s/%s memory limit %q: %w", s.cfg.tmplAtespace, s.cfg.tmpl, l.GetQuantity(), err)
-		}
-		limit, found = n, true
-	}
+	// v1 API: limits are plain numbers (memory_bytes; 0 = none).
+	limit := tmpl.GetResources().GetLimits().GetMemoryBytes()
+	found := limit > 0
 	switch {
 	case !found:
 		slog.Warn("template sets no memory limit; cannot check it against the script",
@@ -359,7 +351,7 @@ func (s *sim) actorSuspended(ctx context.Context, name string) int {
 		return -1
 	}
 	switch a.GetStatus().GetState() {
-	case ateapipb.ActorState_ACTOR_STATE_SUSPENDED, ateapipb.ActorState_ACTOR_STATE_PAUSED:
+	case ateapipb.ActorState_ACTOR_STATE_SUSPENDED: // a node-local (async) park reads SUSPENDED too
 		return 1
 	case ateapipb.ActorState_ACTOR_STATE_RUNNING:
 		return 0
@@ -367,14 +359,20 @@ func (s *sim) actorSuspended(ctx context.Context, name string) int {
 	return -1
 }
 
-// hibernateRPC parks an actor per --lifecycle-mode: SuspendActor (durable,
-// bucket) or PauseActor (node-local checkpoint). Both are re-entrant.
+// hibernateRPC parks an actor per --lifecycle-mode. The PauseActor RPC was
+// removed upstream (substrate#2813, 2026-10-18); both modes are now
+// SuspendActor with a durability mode, the same mapping upstream's glutton
+// benchmark uses: suspend = SYNCHRONOUS (returns once the snapshot is in the
+// bucket), pause = ASYNCHRONOUS (returns once the snapshot is captured on the
+// node; the upload continues in the background). Both are re-entrant. The
+// mode is always explicit: the server default is ASYNCHRONOUS.
 func (s *sim) hibernateRPC(ctx context.Context, ref *ateapipb.ObjectRef) error {
+	mode := ateapipb.DurabilityMode_DURABILITY_MODE_SYNCHRONOUS
 	if s.cfg.lifecycle == "pause" {
-		_, err := s.api.PauseActor(ctx, &ateapipb.PauseActorRequest{Actor: ref})
-		return err
+		mode = ateapipb.DurabilityMode_DURABILITY_MODE_ASYNCHRONOUS
 	}
-	_, err := s.api.SuspendActor(ctx, &ateapipb.SuspendActorRequest{Actor: ref})
+	_, err := s.api.SuspendActor(ctx, &ateapipb.SuspendActorRequest{
+		Actor: ref, Options: &ateapipb.SuspendOptions{Mode: mode}})
 	return err
 }
 

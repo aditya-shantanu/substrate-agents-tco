@@ -34,7 +34,7 @@ import (
 	"time"
 
 	"github.com/adityashantanu/substrate-agents-tco/service/internal/ateclient"
-	"github.com/agent-substrate/substrate/pkg/proto/ateapipb"
+	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -128,6 +128,9 @@ type server struct {
 	maxRunning   time.Duration
 	maxParallel  int
 	unwedgeAfter time.Duration
+	// suspendMode is the durability mode of every SuspendActor this service
+	// issues. Always explicit: the server default is ASYNCHRONOUS.
+	suspendMode ateapipb.DurabilityMode
 
 	mu       sync.Mutex
 	acts     map[string]*activity // actor name -> activity
@@ -159,9 +162,19 @@ func main() {
 		maxParallel = flag.Int("max-concurrent", 8, "max concurrent SuspendActor calls")
 		listen      = flag.String("listen", ":8080", "HTTP listen address (touch API, /metrics, /occupancy.csv)")
 		unwedge     = flag.Duration("unwedge-after", 3*time.Minute, "medic: delete+recreate an actor stuck in SUSPENDING longer than this, freeing its pinned worker (0 disables). Works around a substrate race where a resume arriving mid-suspend leaves the suspend workflow uncommitted; the actor loses its state (recreated from the golden template) and the event is counted in metrics")
+		suspendMode = flag.String("suspend-mode", "sync", "durability of each SuspendActor: sync = return once the snapshot is in the bucket (what this harness has always measured); async = return once it is captured on the node, upload in the background (the API's own default since the PauseActor RPC was removed)")
 	)
 	flag.Parse()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
+	mode := ateapipb.DurabilityMode_DURABILITY_MODE_SYNCHRONOUS
+	switch *suspendMode {
+	case "sync":
+	case "async":
+		mode = ateapipb.DurabilityMode_DURABILITY_MODE_ASYNCHRONOUS
+	default:
+		slog.Error("--suspend-mode must be sync or async", "got", *suspendMode)
+		os.Exit(2)
+	}
 
 	conn, api, err := ateclient.Dial(*endpoint, *caFile, *credBundle, *serverName)
 	if err != nil {
@@ -177,6 +190,7 @@ func main() {
 		maxRunning:   *maxRunning,
 		maxParallel:  *maxParallel,
 		unwedgeAfter: *unwedge,
+		suspendMode:  mode,
 		acts:         map[string]*activity{},
 		inFlight:     map[string]bool{},
 	}
@@ -357,8 +371,7 @@ func (s *server) handlePurge(w http.ResponseWriter, r *http.Request) {
 			go func(name string) {
 				defer func() { <-sem; wg.Done() }()
 				if _, err := s.api.DeleteActor(ctx, &ateapipb.DeleteActorRequest{
-					Actor:    &ateapipb.ObjectRef{Atespace: s.atespace, Name: name},
-					AnyState: true,
+					Actor: &ateapipb.ObjectRef{Atespace: s.atespace, Name: name},
 				}); err == nil {
 					deleted.Add(1)
 				}
@@ -391,7 +404,7 @@ func (s *server) medic(ctx context.Context, name string, tmpl *ateapipb.ObjectRe
 	cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	if _, err := s.api.DeleteActor(cctx, &ateapipb.DeleteActorRequest{
-		Actor: &ateapipb.ObjectRef{Atespace: s.atespace, Name: name}, AnyState: true,
+		Actor: &ateapipb.ObjectRef{Atespace: s.atespace, Name: name},
 	}); err != nil {
 		slog.Warn("medic delete failed", "actor", name, "err", err)
 		return
@@ -423,7 +436,8 @@ func (s *server) suspend(ctx context.Context, name string, forced bool) {
 	cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	_, err := s.api.SuspendActor(cctx, &ateapipb.SuspendActorRequest{
-		Actor: &ateapipb.ObjectRef{Atespace: s.atespace, Name: name},
+		Actor:   &ateapipb.ObjectRef{Atespace: s.atespace, Name: name},
+		Options: &ateapipb.SuspendOptions{Mode: s.suspendMode},
 	})
 	elapsed := time.Since(start)
 	if err != nil {
@@ -447,7 +461,7 @@ func (s *server) listActors(ctx context.Context) ([]*ateapipb.Actor, error) {
 	for {
 		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		resp, err := s.api.ListActors(cctx, &ateapipb.ListActorsRequest{
-			Atespace: s.atespace, PageSize: 1000, PageToken: tok,
+			Atespace: s.atespace, Options: &ateapipb.ListOptions{PageSize: 1000, PageToken: tok},
 		})
 		cancel()
 		if err != nil {
@@ -468,7 +482,7 @@ func (s *server) sampleLoop(ctx context.Context, every time.Duration) {
 		ok := true
 		for {
 			cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			resp, err := s.api.ListWorkers(cctx, &ateapipb.ListWorkersRequest{PageSize: 1000, PageToken: tok})
+			resp, err := s.api.ListWorkers(cctx, &ateapipb.ListWorkersRequest{Options: &ateapipb.ListOptions{PageSize: 1000, PageToken: tok}})
 			cancel()
 			if err != nil {
 				slog.Warn("ListWorkers", "err", err)
@@ -503,11 +517,13 @@ func (s *server) sampleLoop(ctx context.Context, every time.Duration) {
 			Resuming:     c[ateapipb.ActorState_ACTOR_STATE_RESUMING],
 			Suspending:   c[ateapipb.ActorState_ACTOR_STATE_SUSPENDING],
 			Suspended:    c[ateapipb.ActorState_ACTOR_STATE_SUSPENDED],
-			Paused:       c[ateapipb.ActorState_ACTOR_STATE_PAUSED],
-			Crashed:      c[ateapipb.ActorState_ACTOR_STATE_CRASHED],
-			PsiCPUSome:   readPSI("cpu", "some"),
-			PsiMemFull:   readPSI("memory", "full"),
-			PsiIOSome:    readPSI("io", "some"),
+			// Paused stays in the sample (dashboard and CSV column contract)
+			// but is always 0: the v1 API has no PAUSED state — a node-local
+			// (async) park reads SUSPENDED.
+			Crashed:    c[ateapipb.ActorState_ACTOR_STATE_CRASHED],
+			PsiCPUSome: readPSI("cpu", "some"),
+			PsiMemFull: readPSI("memory", "full"),
+			PsiIOSome:  readPSI("io", "some"),
 		}
 		smp.MemTotal, smp.MemAvailable = readMemInfo()
 		s.samplesMu.Lock()

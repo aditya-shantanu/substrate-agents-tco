@@ -32,8 +32,12 @@ func runUIShots(out string) {
 	a.cursor = 5 // Machine type
 	a.cluster = &clusterInfo{
 		probedKey: a.cfg.probeKey(), exists: true, status: "RUNNING",
-		version: "1.36.4", nodes: 2,
-		pools: []poolInfo{{Name: "substrate-node-pool", Machine: "c3-standard-4", Count: 2, Status: "RUNNING"}},
+		version: "1.37.2", nodes: 4,
+		pools: []poolInfo{
+			{Name: "substrate-node-pool", Machine: "c3-standard-4", Count: 2, Status: "RUNNING"},
+			{Name: "ate-system-infra", Machine: "e2-standard-4", Count: 1, Status: "RUNNING"},
+			{Name: "ate-postgres", Machine: "e2-standard-4", Count: 1, Status: "RUNNING"},
+		},
 	}
 	shot(out, "config", a.viewConfig())
 

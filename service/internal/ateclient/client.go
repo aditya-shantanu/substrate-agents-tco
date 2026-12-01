@@ -15,7 +15,7 @@ import (
 	"os"
 	"sync"
 
-	"github.com/agent-substrate/substrate/pkg/proto/ateapipb"
+	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 )
@@ -24,8 +24,14 @@ import (
 const (
 	DefaultEndpoint   = "dns:///api.ate-system.svc.cluster.local:443"
 	DefaultServerName = "api.ate-system.svc"
-	DefaultCAFile     = "/run/servicedns-ca/ca.crt"
-	DefaultCredBundle = "/run/podidentity.podcert.ate.dev/credential-bundle.pem"
+	// The atenet router serves actors over HTTPS only and requires a client
+	// certificate (its allowlist names client SPIFFE IDs). Its servicedns
+	// serving cert carries the 3-label name, so that is both the host to
+	// dial and the name to verify.
+	DefaultRouterURL        = "https://atenet-router.ate-system.svc"
+	DefaultRouterServerName = "atenet-router.ate-system.svc"
+	DefaultCAFile           = "/run/servicedns-ca/ca.crt"
+	DefaultCredBundle       = "/run/podidentity.podcert.ate.dev/credential-bundle.pem"
 )
 
 type bundleCache struct {
@@ -64,26 +70,40 @@ func (c *bundleCache) get() (*tls.Certificate, error) {
 	return &cert, nil
 }
 
-// Dial opens an authenticated gRPC connection to ateapi and returns the
-// Control client. ateapi rejects unauthenticated calls, so the credential
-// bundle is required.
-func Dial(endpoint, caFile, credBundle, serverName string) (*grpc.ClientConn, ateapipb.ControlClient, error) {
+// TLSConfig is the mutual-TLS client configuration both Substrate front
+// doors take: ateapi (gRPC) and the atenet router (HTTPS). The server is
+// verified against the servicedns CA under serverName; the client presents
+// the pod certificate from credBundle, re-read on rotation.
+func TLSConfig(caFile, credBundle, serverName string) (*tls.Config, error) {
 	caPEM, err := os.ReadFile(caFile)
 	if err != nil {
-		return nil, nil, fmt.Errorf("read CA file: %w", err)
+		return nil, fmt.Errorf("read CA file: %w", err)
 	}
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(caPEM) {
-		return nil, nil, fmt.Errorf("no certificates in CA file %q", caFile)
+		return nil, fmt.Errorf("no certificates in CA file %q", caFile)
+	}
+	if _, err := os.Stat(credBundle); err != nil {
+		return nil, fmt.Errorf("credential bundle: %w", err)
 	}
 	cache := &bundleCache{path: credBundle}
-	tlsCfg := &tls.Config{
+	return &tls.Config{
 		MinVersion: tls.VersionTLS13,
 		RootCAs:    pool,
 		ServerName: serverName,
 		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 			return cache.get()
 		},
+	}, nil
+}
+
+// Dial opens an authenticated gRPC connection to ateapi and returns the
+// Control client. ateapi rejects unauthenticated calls, so the credential
+// bundle is required.
+func Dial(endpoint, caFile, credBundle, serverName string) (*grpc.ClientConn, ateapipb.ControlClient, error) {
+	tlsCfg, err := TLSConfig(caFile, credBundle, serverName)
+	if err != nil {
+		return nil, nil, err
 	}
 	conn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg)))
 	if err != nil {

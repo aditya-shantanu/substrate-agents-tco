@@ -12,6 +12,9 @@
 # measured COST PER AGENT PER MONTH.
 # Knob defaults live in lib.sh; override via environment: WORKER_COUNT, AGENTS, COMPRESS,
 # DURATION, IDLE_TIMEOUT, PRICE_MODEL.
+# kubectl goes through this harness's own kubeconfig (lib.sh prints nothing to
+# yours); to poke at the cluster from another shell: export KUBECONFIG=<path
+# printed at the end of the run>.
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 FORCE=0
@@ -51,60 +54,8 @@ run_quiet() { # indent child output, keep it visible but subordinate
 
 stage_skip() { echo "${GREEN} ✓ already in place — skipped ${DIM}(--force redoes it)${RESET}"; }
 
-cluster_ready() {
-  [[ "$(gcloud container clusters describe "${CLUSTER_NAME}" --location "${CLUSTER_LOCATION}" \
-        --project "${PROJECT_ID}" --format='value(status)' 2>/dev/null)" == "RUNNING" ]] \
-    && kubectl get ns >/dev/null 2>&1 || return 1
-  # A requested swap change means stage 1 must run (it applies swapConfig).
-  if [[ -n "${SWAP_GIB:-}" ]]; then
-    local cur
-    cur=$(gcloud beta container node-pools describe substrate-node-pool \
-      --cluster "${CLUSTER_NAME}" --location "${CLUSTER_LOCATION}" --project "${PROJECT_ID}" \
-      --format='value(config.linuxNodeConfig.swapConfig.bootDiskProfile.swapSizeGib)' 2>/dev/null)
-    [[ "${cur}" == "${SWAP_GIB}" ]] || return 1
-  fi
-  return 0
-}
-substrate_ready() {
-  [[ "$(kubectl -n ate-system get deploy ate-api-server -o jsonpath='{.status.readyReplicas}' 2>/dev/null)" -ge 1 ]] 2>/dev/null || return 1
-  # Recreated nodes lose the ate.dev/substrate-version label, leaving the
-  # atelet DS with desired 0 (and workers with no credential broker). Only
-  # a scheduled-and-ready atelet counts — otherwise stage 2 must rerun so
-  # its relabel guard can fix the nodes.
-  local ds ready
-  ds=$(kubectl -n ate-system get ds -o name 2>/dev/null | grep atelet | head -1) || return 1
-  [[ -n "$ds" ]] || return 1
-  ready=$(kubectl -n ate-system get "$ds" -o jsonpath='{.status.numberReady}' 2>/dev/null)
-  [[ "${ready:-0}" -ge 1 ]]
-}
-workloads_ready() {
-  local ready
-  ready=$(kubectl -n benchmark-workloads get workerpool benchmark-ateom \
-          -o jsonpath='{.status.readyReplicas}' 2>/dev/null) || return 1
-  [[ "${ready:-0}" -eq "${WORKER_COUNT}" ]] || return 1
-  local ate="${SUBSTRATE_REPO}/bin/kubectl-ate"
-  [[ -x "$ate" ]] || ate=$(command -v kubectl-ate 2>/dev/null || true)
-  [[ -n "$ate" ]] || return 0   # CLI not built; trust the pool
-  # main prints the golden snapshot as a UUID tag (older builds printed a gs:// URL): accept either
-  # A transient CLI failure (port-forward flake, API timeout) must never trigger a
-  # redeploy: deploy.sh recreates the actor template and rolls the worker pool, which
-  # crashes every awake actor. Retry, and treat a CLI that cannot answer as "ready".
-  local tmpl rc=1
-  for attempt in 1 2 3; do
-    tmpl=$("$ate" get actor-templates -a benchmark-workloads 2>/dev/null) && rc=0 && break
-    sleep 5
-  done
-  [[ $rc -eq 0 ]] || { echo "workloads_ready: template listing unavailable; assuming deployed" >&2; return 0; }
-  grep -qE "glutton +SANDBOX_CLASS_[A-Z]+ +([0-9a-f-]{36}|gs://)" <<<"$tmpl" || return 1
-  # The per-actor memory limit lives in the template: redeploy if it changed.
-  local cur
-  cur=$("$ate" get actor-template glutton -a benchmark-workloads -o json 2>/dev/null \
-    | python3 -c 'import json,sys
-t=json.load(sys.stdin); t=t["actorTemplates"][0] if "actorTemplates" in t else t
-print(next((l.get("quantity","") for l in (t.get("resources",{}).get("limits") or []) if l.get("name")=="memory"), ""))' 2>/dev/null)
-  [[ -z "$cur" || "$cur" == "${ACTOR_MEMORY}" ]]
-}
-
+# cluster_ready / substrate_ready / workloads_ready live in lib.sh (the tco
+# TUI uses the same checks).
 TOTAL=5
 stage 1 $TOTAL "GKE cluster '${CLUSTER_NAME}' + snapshot bucket + IAM  ${DIM}(~10-15 min first time)${RESET}"
 if [[ $FORCE == 0 ]] && cluster_ready; then stage_skip; else
@@ -211,7 +162,7 @@ MACHINE_TYPE=$(kubectl get node "${WORKER_NODE:-}" -o jsonpath='{.metadata.label
   || kubectl get nodes -o jsonpath='{.items[0].metadata.labels.node\.kubernetes\.io/instance-type}')
 POOL_NODES=$(kubectl -n benchmark-workloads get pods -l ate.dev/worker-pool \
   -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' 2>/dev/null | sort -u | grep -c . || echo 1)
-SNAP_GIB=$({ gcloud storage du -s "gs://${BUCKET_NAME}/benchmark-workloads/glutton/atespaces/agents-sim/**" 2>/dev/null || true; } \
+SNAP_GIB=$({ gcloud storage du -s "${SNAPSHOT_LOCATION}atespaces/agents-sim/actors/**" 2>/dev/null || true; } \
   | awk -v n="${AGENTS}" '$1>0 {printf "%.3f", $1/n/1073741824}')
 SNAP_GIB=${SNAP_GIB:-0.05}
 
@@ -224,3 +175,4 @@ python3 "${SERVICE_DIR}/analysis/final_report.py" \
   | tee "${OUT}/report.txt"
 
 echo "${DIM}artifacts: ${OUT}${RESET}"
+echo "${DIM}cluster access: export KUBECONFIG=${KUBECONFIG}${RESET}"

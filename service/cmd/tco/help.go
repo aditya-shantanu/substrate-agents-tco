@@ -14,7 +14,7 @@ type helpSection struct {
 var helpSections = []helpSection{
 	{"Cluster", []helpItem{
 		{"GCP project · Zone · Cluster · Substrate repo",
-			"Where everything runs. The panel under these fields shows what already exists — existing pieces are reused, missing ones get created."},
+			"Where everything runs. The panel under these fields shows what already exists — existing pieces are reused, missing ones get created. Substrate repo is the checkout under test (v0.6.0 or later); the cluster itself is provisioned by setup-gcp from a substrate-gke checkout beside it (or $SUBSTRATE_GKE_REPO). kubectl credentials go to a kubeconfig of this tool's own, never yours."},
 	}},
 	{"Machines", []helpItem{
 		{"Sandbox",

@@ -127,6 +127,11 @@ func (a *App) clusterPanel() string {
 		}
 		b.WriteString(state + sSubtle.Render(" cluster ") + sBig.Render(a.cfg.cluster) +
 			sSubtle.Render(fmt.Sprintf("  ·  GKE %s  ·  %d node(s) — will be reused", ci.version, ci.nodes)))
+		if tooOld(ci.version) {
+			b.WriteString("\n   " + sWarn.Render(fmt.Sprintf(
+				"! GKE %s is below 1.%d, the oldest Substrate supports — stage 1 will stop and print the upgrade command; or pick another cluster name",
+				ci.version, minGKEMinor)))
+		}
 		for _, p := range ci.pools {
 			extra := ""
 			if p.Status != "" && p.Status != "RUNNING" {
@@ -162,9 +167,38 @@ func (a *App) prefillFromCluster(ci clusterInfo) {
 		a.cfg.machine = pool.Machine
 		ensureCatalog(pool.Machine)
 	}
-	if a.cfg.nodes == def.nodes && ci.nodes > 0 {
-		a.cfg.nodes = ci.nodes
+	// "Nodes" sizes the worker pool (stage 1 resizes substrate-node-pool to
+	// it), so count worker nodes only: the cluster total includes the system
+	// pools setup-gcp adds (ate-system-infra, ate-postgres), which never
+	// host workers.
+	if workers := ci.nodes - systemNodes(ci.pools); a.cfg.nodes == def.nodes && workers > 0 {
+		a.cfg.nodes = workers
 	}
+}
+
+// systemNodes counts the nodes of setup-gcp's system pools.
+func systemNodes(pools []poolInfo) int {
+	n := 0
+	for _, p := range pools {
+		if p.Name == "ate-system-infra" || p.Name == "ate-postgres" {
+			n += p.Count
+		}
+	}
+	return n
+}
+
+// minGKEMinor is the oldest Kubernetes 1.x minor Substrate supports
+// (setup-gcp's minSupportedMinor): the PodCertificate APIs are v1 from 1.37.
+const minGKEMinor = 37
+
+// tooOld reports whether a GKE version such as "1.36.4" is below the floor.
+// A version it cannot parse is not reported.
+func tooOld(v string) bool {
+	var major, minor int
+	if n, _ := fmt.Sscanf(v, "%d.%d", &major, &minor); n != 2 {
+		return false
+	}
+	return major == 1 && minor < minGKEMinor
 }
 
 var _ = time.Now

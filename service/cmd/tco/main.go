@@ -197,7 +197,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if a.pf != nil && a.pf.Process != nil {
 					_ = a.pf.Process.Kill()
 				}
-				a.pf = exec.Command("kubectl", "-n", "agent-sim", "port-forward", "svc/autosuspender", pfPort+":8080")
+				a.pf = a.portForward()
 				_ = a.pf.Start()
 			}
 		}

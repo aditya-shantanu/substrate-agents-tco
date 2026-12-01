@@ -3,13 +3,13 @@
 # daemon needed; the dashboard is embedded in the binary via go:embed).
 # The Dockerfile remains for docker-preferring environments.
 #
-# Usage: KO_DOCKER_REPO=gcr.io/<project>/ate-images ./build.sh
+# Usage: KO_DOCKER_REPO=<region>-docker.pkg.dev/<project>/ate-images ./build.sh
 # Prints AUTOSUSPENDER_IMAGE / AGENTSIM_IMAGE exports for envsubst on
 # manifests/agent-sim.yaml.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-: "${KO_DOCKER_REPO:?set KO_DOCKER_REPO, e.g. gcr.io/<project>/ate-images}"
+: "${KO_DOCKER_REPO:?set KO_DOCKER_REPO, e.g. <region>-docker.pkg.dev/<project>/ate-images}"
 export KO_DEFAULTPLATFORMS="${KO_DEFAULTPLATFORMS:-linux/amd64}"
 
 cd "${SCRIPT_DIR}"

@@ -37,21 +37,17 @@ type stage struct {
 	dur    time.Duration
 }
 
+// The "already in place?" checks are lib.sh's (cluster_ready,
+// substrate_ready, workloads_ready) — the same ones run.sh uses, so the two
+// front doors cannot drift apart.
 func newStages() []stage {
+	libCheck := func(fn string) func(*App) bool {
+		return func(a *App) bool { return a.shOK(`source ./lib.sh >/dev/null 2>&1 && ` + fn + ` >/dev/null 2>&1`) }
+	}
 	return []stage{
-		{title: "GKE cluster + bucket + IAM", script: "10-bootstrap.sh",
-			skip: func(a *App) bool {
-				st := a.sh(`gcloud container clusters describe "$CLUSTER_NAME" --location "$CLUSTER_LOCATION" --project "$PROJECT_ID" --format='value(status)' 2>/dev/null`)
-				return strings.TrimSpace(st) == "RUNNING" && a.shOK(`kubectl get ns >/dev/null 2>&1`)
-			}},
-		{title: "Substrate control plane", script: "20-install-substrate.sh",
-			skip: func(a *App) bool {
-				return a.shOK(`[ "$(kubectl -n ate-system get deploy ate-api-server -o jsonpath='{.status.readyReplicas}' 2>/dev/null)" -ge 1 ]`)
-			}},
-		{title: "Glutton workload + worker pool", script: "30-deploy-workloads.sh",
-			skip: func(a *App) bool {
-				return a.shOK(`[ "$(kubectl -n benchmark-workloads get workerpool benchmark-ateom -o jsonpath='{.status.readyReplicas}' 2>/dev/null)" = "$WORKER_COUNT" ]`)
-			}},
+		{title: "GKE cluster + bucket + IAM", script: "10-bootstrap.sh", skip: libCheck("cluster_ready")},
+		{title: "Substrate control plane", script: "20-install-substrate.sh", skip: libCheck("substrate_ready")},
+		{title: "Glutton workload + worker pool", script: "30-deploy-workloads.sh", skip: libCheck("workloads_ready")},
 		{title: "Clear previous run artifacts", script: "clean.sh",
 			skip: func(a *App) bool { return false }},
 		{title: "Auto-suspender + agent fleet", script: "40-deploy-experiment.sh",
@@ -160,11 +156,17 @@ func tick() tea.Cmd {
 }
 
 func (a *App) startLive() tea.Cmd {
-	a.pf = exec.Command("kubectl", "-n", "agent-sim", "port-forward", "svc/autosuspender", pfPort+":8080")
-	a.pf.Stdout, a.pf.Stderr = nil, nil
+	a.pf = a.portForward()
 	_ = a.pf.Start()
 	a.liveStart = time.Now()
 	return tick()
+}
+
+// portForward is the dashboard port-forward, on the harness's kubeconfig.
+func (a *App) portForward() *exec.Cmd {
+	pf := exec.Command("kubectl", "-n", "agent-sim", "port-forward", "svc/autosuspender", pfPort+":8080")
+	pf.Env = append(os.Environ(), a.cfg.env()...)
+	return pf
 }
 
 func fetchLive() tea.Msg {
@@ -247,7 +249,7 @@ WORKER_NODE=$(kubectl -n benchmark-workloads get pods -l ate.dev/worker-pool -o 
 MACHINE_TYPE=$(kubectl get node "${WORKER_NODE:-}" -o jsonpath='{.metadata.labels.node\.kubernetes\.io/instance-type}' 2>/dev/null \
   || kubectl get nodes -o jsonpath='{.items[0].metadata.labels.node\.kubernetes\.io/instance-type}')
 POOL_NODES=$(kubectl -n benchmark-workloads get pods -l ate.dev/worker-pool -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' | sort -u | grep -c . || echo 1)
-SNAP_GIB=$(gcloud storage du -s "gs://${BUCKET_NAME}/benchmark-workloads/glutton/atespaces/agents-sim/**" 2>/dev/null | awk -v n="${AGENTS}" '$1>0 {printf "%%.3f", $1/n/1073741824}')
+SNAP_GIB=$(gcloud storage du -s "${SNAPSHOT_LOCATION}atespaces/agents-sim/actors/**" 2>/dev/null | awk -v n="${AGENTS}" '$1>0 {printf "%%.3f", $1/n/1073741824}')
 python3 "%s/analysis/final_report.py" \
   --run-log "$OUT/run.log" --occupancy "$OUT/occupancy.csv" --metrics "$OUT/metrics.txt" \
   --compress "${COMPRESS}" --machine-type "$MACHINE_TYPE" --pool-workers "${WORKER_COUNT}" \
@@ -455,5 +457,6 @@ func (a *App) viewDone() string {
 	}
 	return a.headerView() + "\n" + body + "\n" + extra +
 		sSubtle.Render(" artifacts: "+a.outDir) + "\n" +
+		sSubtle.Render(" cluster access: export KUBECONFIG="+a.cfg.kubeconfig()) + "\n" +
 		hints(hs)
 }

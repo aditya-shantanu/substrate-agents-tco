@@ -57,3 +57,59 @@ func TestPersonalEnvHasNoTaskOverrides(t *testing.T) {
 		t.Error("WORKLOAD=personal missing")
 	}
 }
+
+// The install contract with experiment/lib.sh: the machine type under the
+// name setup-gcp reads, a kubeconfig of the harness's own, the snapshot
+// location ate-setup requires, and no registry override (lib.sh picks the
+// Artifact Registry repository stage 1 creates).
+func TestInstallEnv(t *testing.T) {
+	t.Setenv("KUBECONFIG", "")
+	t.Setenv("TCO_CACHE_DIR", "/cache/tco")
+	t.Setenv("SUBSTRATE_GKE_REPO", "")
+	c := testConfig()
+	c.project, c.zone, c.cluster, c.subsRepo = "proj", "us-central1-c", "agents-tco", "/src/substrate"
+	env := strings.Join(c.env(), "\n")
+	for _, want := range []string{
+		"NODE_MACHINE_TYPE=c3-standard-4",
+		"KUBECONFIG=/cache/tco/kubeconfig/gke_proj_us-central1-c_agents-tco.yaml",
+		"SUBSTRATE_GKE_REPO=/src/substrate-gke",
+		"BUCKET_NAME=snapshot-agents-tco-proj",
+		"SNAPSHOT_LOCATION=gs://snapshot-agents-tco-proj/",
+	} {
+		if !strings.Contains(env, want) {
+			t.Errorf("env missing %s:\n%s", want, env)
+		}
+	}
+	for _, stale := range []string{"GVISOR_NODE_MACHINE_TYPE", "KO_DOCKER_REPO", "gcr.io"} {
+		if strings.Contains(env, stale) {
+			t.Errorf("env still carries %s:\n%s", stale, env)
+		}
+	}
+	t.Setenv("KUBECONFIG", "/home/me/kube.yaml")
+	if got := c.kubeconfig(); got != "/home/me/kube.yaml" {
+		t.Errorf("an exported KUBECONFIG must be respected, got %s", got)
+	}
+	t.Setenv("SUBSTRATE_GKE_REPO", "/elsewhere/gke")
+	if got := c.gkeRepo(); got != "/elsewhere/gke" {
+		t.Errorf("SUBSTRATE_GKE_REPO must win, got %s", got)
+	}
+}
+
+func TestClusterProbeHelpers(t *testing.T) {
+	for v, want := range map[string]bool{"1.36.4": true, "1.37.0": false, "1.38.1": false, "": false, "latest": false} {
+		if tooOld(v) != want {
+			t.Errorf("tooOld(%q) = %v, want %v", v, !want, want)
+		}
+	}
+	pools := []poolInfo{{Name: "substrate-node-pool", Count: 2}, {Name: "ate-system-infra", Count: 1}, {Name: "ate-postgres", Count: 1}}
+	if n := systemNodes(pools); n != 2 {
+		t.Errorf("systemNodes = %d, want 2", n)
+	}
+	// A 4-node cluster with two system nodes has 2 worker nodes: the Nodes
+	// knob must not become 4 (stage 1 would resize the worker pool to it).
+	a := &App{cfg: defaultConfig()}
+	a.prefillFromCluster(clusterInfo{exists: true, nodes: 4, pools: pools})
+	if a.cfg.nodes != 2 {
+		t.Errorf("prefilled nodes = %d, want 2", a.cfg.nodes)
+	}
+}

@@ -141,21 +141,57 @@ func regionOf(zone string) string {
 	return zone
 }
 
+// gkeRepo is the substrate-gke checkout stage 1 and teardown run setup-gcp
+// from: SUBSTRATE_GKE_REPO, else substrate-gke beside the Substrate repo.
+func (c config) gkeRepo() string {
+	if v := os.Getenv("SUBSTRATE_GKE_REPO"); v != "" {
+		return v
+	}
+	return filepath.Join(filepath.Dir(filepath.Clean(c.subsRepo)), "substrate-gke")
+}
+
+// kubeconfig mirrors lib.sh: an exported KUBECONFIG is respected; otherwise
+// one file per cluster under the harness's cache directory, named by the
+// context gcloud writes for it.
+func (c config) kubeconfig() string {
+	if v := os.Getenv("KUBECONFIG"); v != "" {
+		return v
+	}
+	cache := os.Getenv("TCO_CACHE_DIR")
+	if cache == "" {
+		base := os.Getenv("XDG_CACHE_HOME")
+		if base == "" {
+			home, _ := os.UserHomeDir()
+			base = filepath.Join(home, ".cache")
+		}
+		cache = filepath.Join(base, "substrate-agents-tco")
+	}
+	return filepath.Join(cache, "kubeconfig", "gke_"+c.project+"_"+c.zone+"_"+c.cluster+".yaml")
+}
+
 func (c config) env() []string {
 	lt := "false"
 	if c.loadTest {
 		lt = "true"
 	}
+	bucket := "snapshot-" + c.cluster + "-" + c.project
 	env := []string{
 		"PROJECT_ID=" + c.project,
 		"CLUSTER_LOCATION=" + c.zone,
 		"GCE_REGION=" + regionOf(c.zone),
 		"CLUSTER_NAME=" + c.cluster,
 		"SUBSTRATE_REPO=" + c.subsRepo,
-		"BUCKET_NAME=snapshot-" + c.cluster + "-" + c.project,
-		"KO_DOCKER_REPO=gcr.io/" + c.project + "/ate-images",
+		"SUBSTRATE_GKE_REPO=" + c.gkeRepo(),
+		// Everything this app runs — stages, probes, port-forwards,
+		// diagnostics — reaches the cluster through a kubeconfig of its own,
+		// never the current context of the user's (see lib.sh).
+		"KUBECONFIG=" + c.kubeconfig(),
+		"BUCKET_NAME=" + bucket,
+		"SNAPSHOT_LOCATION=gs://" + bucket + "/",
+		// KO_DOCKER_REPO is left to lib.sh: an Artifact Registry repository
+		// that stage 1 creates and lets the nodes pull from.
 		"SANDBOX_CLASS=" + c.sandbox,
-		"GVISOR_NODE_MACHINE_TYPE=" + c.machine,
+		"NODE_MACHINE_TYPE=" + c.machine,
 		fmt.Sprintf("NODE_COUNT=%d", c.nodes),
 		fmt.Sprintf("WORKER_COUNT=%d", c.workers),
 		fmt.Sprintf("AGENTS=%d", c.agents),

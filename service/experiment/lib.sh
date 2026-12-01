@@ -9,7 +9,19 @@ set -euo pipefail
 EXP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SERVICE_DIR="$(dirname "${EXP_DIR}")"
 
+# Two sibling checkouts drive the install (the split substrate-gke documents
+# in docs/manual-gke-setup.md):
+#   SUBSTRATE_GKE_REPO  ai-on-gke/substrate-gke — tools/setup-gcp (cluster,
+#                       buckets, service accounts, IAM) and its teardown.sh.
+#                       setup-gcp left the Substrate repo in 2026-10
+#                       (agent-substrate/substrate#2304).
+#   SUBSTRATE_REPO      agent-substrate/substrate at the revision under test —
+#                       cmd/ate-setup (control plane; replaced
+#                       hack/install-ate.sh) and benchmarking/workloads.
+#                       v0.6.0 or later; the v1 API (api/ateapi/v1) is what
+#                       agentsim and the autosuspender are built against.
 export SUBSTRATE_REPO="${SUBSTRATE_REPO:-$HOME/repos/substrate}"
+export SUBSTRATE_GKE_REPO="${SUBSTRATE_GKE_REPO:-$HOME/repos/substrate-gke}"
 
 export PROJECT_ID="${PROJECT_ID:-$(gcloud config get-value project 2>/dev/null)}"
 export PROJECT_NUMBER="${PROJECT_NUMBER:-$(gcloud projects describe ${PROJECT_ID} --format='value(projectNumber)')}"
@@ -19,23 +31,88 @@ export NETWORK="${NETWORK:-default}"
 export SUBNETWORK="${SUBNETWORK:-default}"
 
 export CLUSTER_NAME="${CLUSTER_NAME:-agents-tco}"
-# Substrate needs GKE >= 1.36 (beta APIs at creation — setup-gcp handles it)
-# or >= 1.37. List valid versions:
-#   gcloud container get-server-config --zone $CLUSTER_LOCATION --format=json
-export CLUSTER_VERSION="${CLUSTER_VERSION:-1.36.4-gke.1495000}"
-export NODE_POOL_NAME="${NODE_POOL_NAME:-gvisor-pool}"
-export NODE_POOL_VERSION="${NODE_POOL_VERSION:-${CLUSTER_VERSION}}"
+# Substrate needs GKE 1.37 or later on the control plane AND every node pool
+# (PodCertificate APIs under v1); setup-gcp rejects anything older. GKE serves
+# a version only in the release channels that carry it, so the two travel
+# together. List what a channel has:
+#   gcloud container get-server-config --location $CLUSTER_LOCATION --format=json
+export CLUSTER_VERSION="${CLUSTER_VERSION:-1.37}"
+export RELEASE_CHANNEL="${RELEASE_CHANNEL:-rapid}"
+# setup-gcp names the pool it creates; only its teardown.sh reads this.
+export NODE_POOL_NAME="${NODE_POOL_NAME:-substrate-node-pool}"
 # Machine type for the substrate node pool. microVM needs a nested-virt
-# capable type: n1/n2/n4/c2/c3/c4 (Intel) or n4d.
-export GVISOR_NODE_MACHINE_TYPE="${GVISOR_NODE_MACHINE_TYPE:-c3-standard-4}"
+# capable type: n1/n2/n4/c2/c3/c4 (Intel) or n4d. GVISOR_NODE_MACHINE_TYPE is
+# the old name (setup-gcp still reads it, with a deprecation warning).
+export NODE_MACHINE_TYPE="${NODE_MACHINE_TYPE:-${GVISOR_NODE_MACHINE_TYPE:-c3-standard-4}}"
+unset GVISOR_NODE_MACHINE_TYPE
+# Nested virtualization (/dev/kvm for microVM workers) is fixed when the pool
+# is created, and setup-gcp turns it on by default — which GKE refuses on a
+# machine family without it, and on bare metal (which has KVM natively). So
+# default it from the machine type; override to force either way.
+nested_virt_default() {
+  case "${NODE_MACHINE_TYPE}" in
+    *-metal) echo false ;;
+    n1-*|n2-*|n4-*|n4d-*|c2-*|c3-*|c4-*) echo true ;;
+    *) echo false ;;
+  esac
+}
+export ENABLE_NESTED_VIRTUALIZATION="${ENABLE_NESTED_VIRTUALIZATION:-$(nested_virt_default)}"
+# A new cluster gets two one-node system pools (ate-system-infra, ate-postgres;
+# e2-standard-4) that keep Substrate's control plane and PostgreSQL off the
+# worker nodes — so the nodes we price run workers only. false = one shared
+# pool, as before 2026-11. Read only when the cluster is created.
+export SEPARATE_SYSTEM_NODES="${SEPARATE_SYSTEM_NODES:-true}"
 # Resize the pool to this many nodes after bootstrap (empty = leave as-is).
 export NODE_COUNT="${NODE_COUNT:-}"
 
-export KUBECTL_CONTEXT="${KUBECTL_CONTEXT:-}"
+# At most 56 characters: setup-gcp creates "${BUCKET_NAME}-assets" beside it.
 export BUCKET_NAME="${BUCKET_NAME:-snapshot-${CLUSTER_NAME}-${PROJECT_ID}}"
-export KO_DOCKER_REPO="${KO_DOCKER_REPO:-gcr.io/${PROJECT_ID}/ate-images}"
+# Cluster-wide location ate-api-server stores snapshots under, and the service
+# account snapshot transfers run as. ate-setup refuses to deploy on GKE
+# without both; setup-gcp grants the account access to this bucket only, so
+# the location is always the bucket root.
+export SNAPSHOT_LOCATION="gs://${BUCKET_NAME}/"
+export SNAPSHOT_TRANSFER_GSA_NAME="${SNAPSHOT_TRANSFER_GSA_NAME:-ate-snapshot-transfer}"
+export NODE_GSA_NAME="${NODE_GSA_NAME:-ate-gke-node}"
+# Images built from source (ko) are pushed here. The nodes run as a
+# least-privilege service account and can pull only from repositories
+# setup-gcp grants them, so the default is an Artifact Registry repository
+# that bootstrap creates (--create-repository) and grants in one step. Point
+# KO_DOCKER_REPO elsewhere and bootstrap grants that repository instead (or
+# prints the grant command when it cannot).
+export ARTIFACT_REGISTRY_REPOSITORY="${ARTIFACT_REGISTRY_REPOSITORY:-ate-images}"
+DEFAULT_KO_DOCKER_REPO="${GCE_REGION}-docker.pkg.dev/${PROJECT_ID}/${ARTIFACT_REGISTRY_REPOSITORY}"
+export KO_DOCKER_REPO="${KO_DOCKER_REPO:-${DEFAULT_KO_DOCKER_REPO}}"
+export CREATE_ARTIFACT_REPOSITORY="${CREATE_ARTIFACT_REPOSITORY:-$([[ "${KO_DOCKER_REPO}" == "${DEFAULT_KO_DOCKER_REPO}" ]] && echo true || echo false)}"
 export KO_DEFAULTPLATFORMS="${KO_DEFAULTPLATFORMS:-linux/amd64}"
 export PATH="$HOME/go/bin:$PATH"   # ko lives here if installed via `go install`
+
+# --- kubectl credentials: a kubeconfig of our own, never the user's ---
+# Every stage (and ate-setup, deploy.sh, ko, kubectl-ate under them) talks to
+# the cluster through this file, so nothing here reads or switches the
+# current context of ~/.kube/config — which other work on the same machine
+# may be using. An exported KUBECONFIG is respected as-is. The context name
+# is the one gcloud writes for the cluster.
+export KUBE_CONTEXT="gke_${PROJECT_ID}_${CLUSTER_LOCATION}_${CLUSTER_NAME}"
+TCO_CACHE_DIR="${TCO_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/substrate-agents-tco}"
+if [[ -z "${KUBECONFIG:-}" ]]; then
+  export KUBECONFIG="${TCO_CACHE_DIR}/kubeconfig/${KUBE_CONTEXT}.yaml"
+  mkdir -p "$(dirname "${KUBECONFIG}")"
+fi
+# ate-setup treats a non-empty context as "credentials already configured"
+# and skips its own get-credentials; kubectl/ko use the file's current
+# context, which fetch_credentials sets to the same name.
+export KUBECTL_CONTEXT="${KUBECTL_CONTEXT:-${KUBE_CONTEXT}}"
+
+# The pods of this harness (autosuspender, agentsim) run as agent-sim/default
+# and authenticate to Substrate with their pod certificate, whose SPIFFE ID
+# is this. It must be on the router's allowlist and hold an API role — both
+# are install-time settings (20-install-substrate.sh).
+export SIM_NAMESPACE="agent-sim"
+export SIM_SPIFFE_ID="spiffe://cluster.local/ns/${SIM_NAMESPACE}/sa/default"
+# The benchmark WorkerPool (and its Deployment) in benchmark-workloads;
+# upstream renamed it from benchmark-ateom in 2026-10.
+export WORKER_POOL="${WORKER_POOL:-benchmark-worker}"
 
 # --- experiment knobs ---
 export SANDBOX_CLASS="${SANDBOX_CLASS:-gvisor}"   # gvisor | microvm
@@ -94,10 +171,15 @@ export SCRIPT_LOOP="${SCRIPT_LOOP:-false}"
 # served one at a time — wake by ping, PING_LIVE awake, suspend, PING_WAIT —
 # no memory fill, no other work. Overcommit is N:1 by construction.
 # LIFECYCLE_MODE: how agentsim parks an actor it has finished with (script
-# driver mode, one-ping, the first park after setup): suspend = durable
-# checkpoint in the bucket; pause = node-local checkpoint (PauseActor), the
-# actor resumes on the same node. Pause skips the bucket round trip.
+# driver mode, one-ping, the first park after setup). The PauseActor RPC is
+# gone (substrate#2813); both are SuspendActor with a durability mode:
+# suspend = synchronous, returns once the checkpoint is in the bucket;
+# pause = asynchronous, returns once the checkpoint is captured on the node
+# (the actor resumes there; the upload continues in the background).
+# SUSPEND_MODE is the same choice for the autosuspender's idle suspends
+# (sync | async); sync is what every archived run measured.
 export LIFECYCLE_MODE="${LIFECYCLE_MODE:-suspend}"
+export SUSPEND_MODE="${SUSPEND_MODE:-sync}"
 export PING_ACTORS_PER_USER="${PING_ACTORS_PER_USER:-0}"
 export PING_WAIT="${PING_WAIT:-10s}"
 export PING_LIVE="${PING_LIVE:-0s}"
@@ -231,18 +313,197 @@ if [[ ! -d "${SUBSTRATE_REPO}" ]]; then
   echo "SUBSTRATE_REPO=${SUBSTRATE_REPO} does not exist." >&2
   exit 1
 fi
+if [[ ! -f "${SUBSTRATE_REPO}/cmd/ate-setup/main.go" ]]; then
+  echo "SUBSTRATE_REPO=${SUBSTRATE_REPO} has no cmd/ate-setup: this harness needs Substrate v0.6.0 or later (hack/install-ate.sh is gone)." >&2
+  exit 1
+fi
+if (( ${#BUCKET_NAME} > 56 )); then
+  echo "BUCKET_NAME=${BUCKET_NAME} is ${#BUCKET_NAME} characters; at most 56 (setup-gcp creates \"\${BUCKET_NAME}-assets\" beside it). Set BUCKET_NAME." >&2
+  exit 1
+fi
 
-# The substrate hack/ scripts read env from .ate-dev-env.sh at their repo
-# root; write the RESOLVED values there so they see the same world we do.
+# require_substrate_gke: stages that provision or delete GCP resources need
+# the substrate-gke checkout (setup-gcp and teardown.sh live there now).
+require_substrate_gke() {
+  if [[ ! -f "${SUBSTRATE_GKE_REPO}/tools/setup-gcp/main.go" ]]; then
+    echo "SUBSTRATE_GKE_REPO=${SUBSTRATE_GKE_REPO} has no tools/setup-gcp." >&2
+    echo "Clone https://github.com/ai-on-gke/substrate-gke there, or point SUBSTRATE_GKE_REPO at a checkout." >&2
+    exit 1
+  fi
+}
+
+# fetch_credentials writes the cluster's credentials into $KUBECONFIG (ours,
+# see above) and verifies them. On corp-managed gcloud installs the CLI's own
+# tokens are bound to Certificate Based Access and the GKE endpoint rejects
+# them ("the server has asked for the client to provide credentials"); ADC
+# tokens are not CBA-bound, so retry with an ADC-using kubeconfig entry. The
+# switch is an environment variable for this process tree — the user's
+# gcloud configuration is left alone.
+fetch_credentials() {
+  gcloud container clusters get-credentials "${CLUSTER_NAME}" \
+    --location "${CLUSTER_LOCATION}" --project "${PROJECT_ID}" >/dev/null || return 1
+  kubectl get ns >/dev/null 2>&1 && return 0
+  echo "kubectl auth failed; retrying with Application Default Credentials..." >&2
+  export CLOUDSDK_CONTAINER_USE_APPLICATION_DEFAULT_CREDENTIALS=true
+  gcloud container clusters get-credentials "${CLUSTER_NAME}" \
+    --location "${CLUSTER_LOCATION}" --project "${PROJECT_ID}" >/dev/null || return 1
+  kubectl get ns >/dev/null 2>&1
+}
+
+# kube_ready: the kubeconfig reaches the cluster, fetching credentials first
+# when it does not yet (a fresh kubeconfig, or expired exec credentials).
+kube_ready() {
+  kubectl get ns >/dev/null 2>&1 && return 0
+  fetch_credentials
+}
+
+# require_kube: for stages that only make sense on a reachable cluster.
+require_kube() {
+  kube_ready && return 0
+  echo "cannot reach cluster ${CLUSTER_NAME} (${CLUSTER_LOCATION}, project ${PROJECT_ID}) through ${KUBECONFIG}" >&2
+  exit 1
+}
+
+# kubectl_ate prints the path of a kubectl-ate built from SUBSTRATE_REPO's
+# current commit, building it once per commit. A binary from another commit
+# is not safe to reuse: the API moved to v1 in 2026-10, and a pre-v1 client
+# (an old bin/kubectl-ate, or one on PATH) cannot talk to a v1 server.
+kubectl_ate() {
+  local rev bin
+  rev="$(git -C "${SUBSTRATE_REPO}" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+  bin="${TCO_CACHE_DIR}/bin/kubectl-ate-${rev}"
+  if [[ ! -x "${bin}" ]]; then
+    mkdir -p "$(dirname "${bin}")"
+    echo "building kubectl-ate at substrate@${rev} (once per commit)..." >&2
+    (cd "${SUBSTRATE_REPO}" && go build -o "${bin}" ./cmd/kubectl-ate) >&2 || return 1
+  fi
+  echo "${bin}"
+}
+
+# deploy_args prints the container args of a Deployment in the Substrate
+# namespace (empty when it does not exist).
+deploy_args() {
+  kubectl -n "${ATE_NAMESPACE:-ate-system}" get deploy "$1" \
+    -o jsonpath='{.spec.template.spec.containers[*].args}' 2>/dev/null || true
+}
+# router_admits_sim / api_admits_sim: this harness's identity is on the
+# ingress router's allowlist / among ate-api-server's bootstrap owners. Both
+# are flags ate-setup writes onto the Deployments at install time.
+# (Output is captured, not piped into grep -q: under pipefail an early-exiting
+# grep can fail the pipeline.)
+router_admits_sim() { [[ "$(deploy_args atenet-router)" == *"${SIM_SPIFFE_ID}"* ]]; }
+api_admits_sim()    { [[ "$(deploy_args ate-api-server)" == *"${SIM_SPIFFE_ID}"* ]]; }
+sim_admitted()      { router_admits_sim && api_admits_sim; }
+
+# --- "already in place?" checks, shared by run.sh and the tco TUI ---
+# Each returns 0 when its stage can be skipped. They only read.
+cluster_ready() {
+  [[ "$(gcloud container clusters describe "${CLUSTER_NAME}" --location "${CLUSTER_LOCATION}" \
+        --project "${PROJECT_ID}" --format='value(status)' 2>/dev/null)" == "RUNNING" ]] || return 1
+  # Credentials go into this harness's own kubeconfig (lib.sh), fetched here
+  # when the file does not have them yet.
+  kube_ready 2>/dev/null || return 1
+  # Substrate needs 1.37+ on the control plane and every node pool; an older
+  # cluster must go through stage 1, where setup-gcp says how to upgrade it.
+  local versions v minor
+  versions=$(gcloud container clusters describe "${CLUSTER_NAME}" --location "${CLUSTER_LOCATION}" \
+    --project "${PROJECT_ID}" --format='value(currentMasterVersion,nodePools[].version)' 2>/dev/null | tr ';\t' '  ')
+  for v in ${versions}; do
+    minor="${v#1.}"; minor="${minor%%.*}"
+    [[ "${minor}" =~ ^[0-9]+$ ]] && (( minor < 37 )) && return 1
+  done
+  # A requested swap change means stage 1 must run (it applies swapConfig).
+  if [[ -n "${SWAP_GIB:-}" ]]; then
+    local cur
+    cur=$(gcloud beta container node-pools describe substrate-node-pool \
+      --cluster "${CLUSTER_NAME}" --location "${CLUSTER_LOCATION}" --project "${PROJECT_ID}" \
+      --format='value(config.linuxNodeConfig.swapConfig.bootDiskProfile.swapSizeGib)' 2>/dev/null)
+    [[ "${cur}" == "${SWAP_GIB}" ]] || return 1
+  fi
+  return 0
+}
+substrate_ready() {
+  local ns="${ATE_NAMESPACE:-ate-system}"
+  [[ "$(kubectl -n "${ns}" get deploy ate-api-server -o jsonpath='{.status.readyReplicas}' 2>/dev/null)" -ge 1 ]] 2>/dev/null || return 1
+  # Only a scheduled-and-ready atelet counts: without it workers have no
+  # credential broker and can never report capacity.
+  local ready
+  ready=$(kubectl -n "${ns}" get ds -l app=atelet -o jsonpath='{.items[0].status.numberReady}' 2>/dev/null)
+  [[ "${ready:-0}" -ge 1 ]] || return 1
+  # An install that does not admit this harness (one made by hand, by
+  # substrate-gke's installer, or before v1) is not ready for it: the router
+  # allowlist and the API's bootstrap owners are install-time settings, so
+  # stage 2 has to run and set them.
+  sim_admitted || return 1
+  # microVM runs need the microvm SandboxConfig, which a gVisor-only install skips.
+  if [[ "${SANDBOX_CLASS}" == "microvm" ]]; then
+    local sc
+    sc=$(kubectl get sandboxconfigs -o name 2>/dev/null) || return 1
+    [[ "${sc}" == *microvm* ]] || return 1
+  fi
+}
+workloads_ready() {
+  local ready
+  ready=$(kubectl -n benchmark-workloads get workerpool "${WORKER_POOL}" \
+          -o jsonpath='{.status.readyReplicas}' 2>/dev/null) || return 1
+  [[ "${ready:-0}" -eq "${WORKER_COUNT}" ]] || return 1
+  # The pool must run the sandbox class this run asks for.
+  local cls
+  cls=$(kubectl -n benchmark-workloads get workerpool "${WORKER_POOL}" \
+        -o jsonpath='{.spec.sandboxClasses[*].name}' 2>/dev/null)
+  [[ " ${cls} " == *" ${SANDBOX_CLASS} "* ]] || return 1
+  # kubectl-ate from SUBSTRATE_REPO's current commit (lib.sh builds it once):
+  # an older binary cannot talk to the v1 API.
+  local ate
+  ate=$(kubectl_ate 2>/dev/null) || return 0   # CLI unavailable; trust the pool
+  # A transient CLI failure (port-forward flake, API timeout) must never trigger a
+  # redeploy: deploy.sh recreates the actor template and rolls the worker pool, which
+  # crashes every awake actor. Retry, and treat a CLI that cannot answer as "ready".
+  local tmpl rc=1
+  for attempt in 1 2 3; do
+    tmpl=$("$ate" get actor-template glutton -a benchmark-workloads -o json 2>&1) && rc=0 && break
+    # A template that does not exist is an answer, not a flake: deploy it.
+    shopt -s nocasematch
+    if [[ "$tmpl" == *notfound* || "$tmpl" == *"not found"* ]]; then shopt -u nocasematch; return 1; fi
+    shopt -u nocasematch
+    sleep 5
+  done
+  [[ $rc -eq 0 ]] || { echo "workloads_ready: template lookup unavailable; assuming deployed" >&2; return 0; }
+  # Deployed means the golden snapshot exists; the per-actor memory limit
+  # lives in the template too (bytes in the v1 API): redeploy if it changed.
+  python3 -c '
+import json, sys
+t = json.loads(sys.argv[1])
+t = t["actorTemplates"][0] if "actorTemplates" in t else t
+golden = (((t.get("status") or {}).get("goldenSnapshotStatus") or {}).get("goldenTag") or {}).get("name")
+if not golden:
+    sys.exit(1)
+units = {"Ki": 1 << 10, "Mi": 1 << 20, "Gi": 1 << 30, "Ti": 1 << 40}
+want = sys.argv[2]
+want_bytes = int(want[:-2]) * units[want[-2:]] if want[-2:] in units else int(want)
+have = ((t.get("resources") or {}).get("limits") or {}).get("memoryBytes")
+sys.exit(0 if have is None or int(have) == want_bytes else 1)' "$tmpl" "${ACTOR_MEMORY}" 2>/dev/null
+}
+
+# The substrate scripts we still call (benchmarking/workloads/deploy.sh)
+# source .ate-dev-env.sh at their repo root when it exists, and its exports
+# would override ours; write the RESOLVED values there so they see the same
+# world we do. A file we did not generate is backed up first, once.
 sync_substrate_env() {
+  local f="${SUBSTRATE_REPO}/.ate-dev-env.sh"
+  if [[ -f "${f}" ]] && ! grep -q '^# generated by substrate-agents-tco' "${f}"; then
+    cp "${f}" "${f}.before-agents-tco-$(date +%Y%m%d-%H%M%S)"
+  fi
   {
     echo "# generated by substrate-agents-tco/service/experiment — do not edit"
     for v in PROJECT_ID PROJECT_NUMBER GCE_REGION CLUSTER_LOCATION NETWORK \
-             SUBNETWORK CLUSTER_NAME CLUSTER_VERSION NODE_POOL_NAME \
-             NODE_POOL_VERSION GVISOR_NODE_MACHINE_TYPE KUBECTL_CONTEXT \
-             BUCKET_NAME KO_DOCKER_REPO KO_DEFAULTPLATFORMS; do
+             SUBNETWORK CLUSTER_NAME CLUSTER_VERSION RELEASE_CHANNEL NODE_POOL_NAME \
+             NODE_MACHINE_TYPE ENABLE_NESTED_VIRTUALIZATION SEPARATE_SYSTEM_NODES \
+             KUBECONFIG KUBECTL_CONTEXT BUCKET_NAME SNAPSHOT_LOCATION \
+             SNAPSHOT_TRANSFER_GSA_NAME NODE_GSA_NAME ARTIFACT_REGISTRY_REPOSITORY \
+             KO_DOCKER_REPO KO_DEFAULTPLATFORMS; do
       printf 'export %s=%q\n' "$v" "${!v}"
     done
     printf 'export PATH="$HOME/go/bin:$PATH"\n'
-  } > "${SUBSTRATE_REPO}/.ate-dev-env.sh"
+  } > "${f}"
 }

@@ -37,7 +37,7 @@ import (
 
 	"github.com/adityashantanu/substrate-agents-tco/service/internal/agentscript"
 	"github.com/adityashantanu/substrate-agents-tco/service/internal/ateclient"
-	"github.com/agent-substrate/substrate/pkg/proto/ateapipb"
+	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -152,14 +152,17 @@ type sim struct {
 
 func main() {
 	var c cfg
-	var endpoint, serverName, caFile, credBundle, checkScript string
+	var endpoint, serverName, caFile, credBundle, checkScript, routerServerName string
+	var routerKeepAlive bool
 	flag.StringVar(&checkScript, "check-script", "", "validate this agent-session script (built-in name or YAML path), print its shape, and exit; nothing else runs")
 	flag.StringVar(&endpoint, "api-endpoint", ateclient.DefaultEndpoint, "ateapi gRPC dial target")
 	flag.StringVar(&serverName, "server-name", ateclient.DefaultServerName, "TLS server name of ateapi")
 	flag.StringVar(&caFile, "ca-file", ateclient.DefaultCAFile, "CA bundle verifying ateapi")
 	flag.StringVar(&credBundle, "cred-bundle", ateclient.DefaultCredBundle, "pod certificate credential bundle")
-	flag.StringVar(&c.routerURL, "router-url", "http://atenet-router.ate-system.svc.cluster.local", "atenet router base URL")
-	flag.StringVar(&c.actorDomain, "actor-domain", "actors.resources.substrate.ate.dev", "actor host suffix")
+	flag.StringVar(&c.routerURL, "router-url", ateclient.DefaultRouterURL, "atenet router base URL. The router serves HTTPS only and requires a client certificate on its allowlist: this pod's SPIFFE ID must be in the install's --ingress-allowed-spiffe-ids")
+	flag.StringVar(&routerServerName, "router-server-name", ateclient.DefaultRouterServerName, "TLS server name of the atenet router")
+	flag.BoolVar(&routerKeepAlive, "router-keepalive", false, "reuse connections to the router. Off (the default, and what every archived run used) opens one connection — now one mutual-TLS handshake — per request")
+	flag.StringVar(&c.actorDomain, "actor-domain", "", "legacy: when set, also send Host: <actor>.<atespace>.<domain> (release-0.1 routers). Current routers address actors by the ate-target-actor header only")
 	flag.StringVar(&c.suspenderURL, "suspender-url", "http://autosuspender.agent-sim.svc.cluster.local:8080", "autosuspender activity API; empty disables signals")
 	flag.StringVar(&c.atespace, "atespace", "agents-sim", "atespace for the simulated agents")
 	flag.StringVar(&c.tmplAtespace, "template-atespace", "benchmark-workloads", "atespace of the actor template")
@@ -208,7 +211,7 @@ func main() {
 	flag.BoolVar(&c.scriptCatchup, "script-catchup", true, "swap mode: on an agent's first lap, replay the state-building ops (ingest/write/fill) of the steps before its random entry point into the day; false enters the day cold (no request burst on first wake)")
 	flag.BoolVar(&c.setupParkExisting, "setup-park-existing", false, "reuse a fleet: actors that already exist are not booted, but are suspended if they are awake (lets a rerun skip registration)")
 	flag.IntVar(&c.setupConcurrency, "setup-concurrency", 8, "actors booted and parked concurrently during setup")
-	flag.StringVar(&c.lifecycle, "lifecycle-mode", "suspend", "how the driver parks an actor it has finished with (script driver mode, one-ping, and the first park after setup): suspend = SuspendActor, durable checkpoint in the bucket; pause = PauseActor, node-local checkpoint, resumes on the same node (upstream's --lifecycle-mode)")
+	flag.StringVar(&c.lifecycle, "lifecycle-mode", "suspend", "how the driver parks an actor it has finished with (script driver mode, one-ping, and the first park after setup): suspend = SuspendActor in SYNCHRONOUS durability mode, returns once the checkpoint is in the bucket; pause = SuspendActor in ASYNCHRONOUS mode, returns once the checkpoint is on the node and uploads in the background (upstream's --lifecycle-mode; the PauseActor RPC is gone)")
 	flag.StringVar(&actorPrefix, "actor-prefix", "sim", "actor name prefix (<prefix>-NNNN); use a unique one per run so leftovers of a previous fleet cannot be mistaken for this run's actors")
 	flag.BoolVar(&c.coldStartOnly, "cold-start-only", false, "measure cold starts only: create every agent, time CreateActor, the first ResumeActor (golden-snapshot restore) and the first answered ping, print P50/P90/P99 and the per-actor CSV, then exit (no workload)")
 	flag.Float64Var(&c.failRefusalPct, "fail-refusal-pct", 5, "load-test: stop when router refusals exceed this % of activations in a wave")
@@ -231,9 +234,26 @@ func main() {
 	// exit status 128"), wedging the actor in SUSPENDING and pinning its
 	// worker. Closing connections per request costs a handshake but keeps
 	// suspends clean.
+	// The transport carries the router's mutual-TLS configuration (the same
+	// CA and pod certificate ateapi takes); plain-http targets — the
+	// autosuspender's activity API — ignore it. HTTP/1.1, like upstream's
+	// benchmark client.
+	routerTLS, err := ateclient.TLSConfig(caFile, credBundle, routerServerName)
+	if err != nil {
+		slog.Error("router TLS", "err", err)
+		os.Exit(1)
+	}
+	if !strings.HasPrefix(c.routerURL, "https://") {
+		slog.Warn("--router-url is not https; current atenet routers serve actors over mutual TLS only", "router_url", c.routerURL)
+	}
 	s := &sim{cfg: c, api: api, http: &http.Client{
-		Timeout:   60 * time.Second,
-		Transport: &http.Transport{DisableKeepAlives: true},
+		Timeout: 60 * time.Second,
+		Transport: &http.Transport{
+			DisableKeepAlives:   !routerKeepAlive,
+			TLSClientConfig:     routerTLS,
+			MaxIdleConnsPerHost: 4096,
+			IdleConnTimeout:     5 * time.Minute,
+		},
 	}}
 	ctx := context.Background()
 
@@ -663,10 +683,12 @@ func (s *sim) post(ctx context.Context, actor, path string, body []byte) ([]byte
 	if err != nil {
 		return nil, err
 	}
-	// Send both addressing forms: release-0.1 atenet routes by Host and
-	// ignores the header; main routes by the ate-target-actor header and
-	// ignores Host (lesson from the always-on-agent integration).
-	req.Host = actor + "." + s.cfg.atespace + "." + s.cfg.actorDomain
+	// The router addresses actors by the ate-target-actor header. The Host
+	// form is sent only on request (--actor-domain, release-0.1 routers):
+	// upstream's client leaves :authority as the router's own name.
+	if s.cfg.actorDomain != "" {
+		req.Host = actor + "." + s.cfg.atespace + "." + s.cfg.actorDomain
+	}
 	req.Header.Set("ate-target-actor", s.cfg.atespace+"/"+actor)
 	req.Header.Set("Content-Type", "application/x-protobuf")
 	resp, err := s.http.Do(req)

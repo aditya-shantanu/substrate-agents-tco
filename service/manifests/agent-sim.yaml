@@ -2,10 +2,19 @@
 # Substitute ${AUTOSUSPENDER_IMAGE} and ${AGENTSIM_IMAGE} (envsubst; build.sh
 # prints them) before applying, and deploy the glutton ActorTemplate first
 # (substrate/benchmarking/workloads/deploy.sh).
+#
+# Both pods run as agent-sim/default and authenticate to Substrate with their
+# pod certificate (spiffe://cluster.local/ns/agent-sim/sa/default). Substrate
+# v1 must be installed with that identity on the router's allowlist and as an
+# API bootstrap owner (experiment/20-install-substrate.sh does both), and the
+# namespace needs the api-access label below or the API server's
+# NetworkPolicy drops every call.
 apiVersion: v1
 kind: Namespace
 metadata:
   name: agent-sim
+  labels:
+    ate.dev/api-access: "true"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -32,6 +41,7 @@ spec:
         - --poll=2s
         - --max-running=${MAX_RUNNING}
         - --max-concurrent=8
+        - --suspend-mode=${SUSPEND_MODE}   # sync (snapshot in the bucket before the call returns) | async
         env:
         - name: NODE_NAME
           valueFrom: { fieldRef: { fieldPath: spec.nodeName } }

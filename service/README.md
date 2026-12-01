@@ -33,7 +33,13 @@ deep-dive (mean/p99/peak busy workers — size on the peak).
   (on corp-managed machines the CLI's own tokens are CBA-bound and GKE rejects
   them; the bootstrap detects this and switches kubectl to ADC automatically)
 - `kubectl`, `envsubst`, Go, and `ko`: `go install github.com/google/ko@latest`
-- the substrate repo checked out next door (default `~/repos/substrate`)
+- the substrate repo checked out next door (default `~/repos/substrate`,
+  v0.6.0 or later — the harness is built against the v1 API), and
+  [substrate-gke](https://github.com/ai-on-gke/substrate-gke) beside it
+  (default `~/repos/substrate-gke`, or `SUBSTRATE_GKE_REPO`) for `setup-gcp`
+  and teardown
+- `jq`, and docker credentials for the image registry
+  (`gcloud auth configure-docker <region>-docker.pkg.dev`)
 - a GCP project you can create clusters in
 
 There is **no config file** — the TUI pre-fills everything (project detected
@@ -104,10 +110,15 @@ For debugging or partial reruns, each stage stands alone:
 
 ```bash
 cd service/experiment
-./10-bootstrap.sh               # GKE cluster + GCS bucket + IAM (~10-15 min)
-./20-install-substrate.sh       # Substrate control plane (ko build + install)
-./30-deploy-workloads.sh        # glutton ActorTemplates + WorkerPool ($WORKER_COUNT)
+./10-bootstrap.sh               # substrate-gke's setup-gcp: GKE 1.37 cluster, buckets, service accounts, IAM (~10-15 min)
+./20-install-substrate.sh       # Substrate control plane via ate-setup (ko build + install)
+./30-deploy-workloads.sh        # glutton ActorTemplate + benchmark-worker WorkerPool ($WORKER_COUNT)
 ./40-deploy-experiment.sh       # our images (ko) + autosuspender + agentsim Job
+
+# kubectl credentials live in a kubeconfig of this harness's own (your
+# ~/.kube/config and its current context are never touched); every script
+# prints the path. For your own shell:
+export KUBECONFIG=~/.cache/substrate-agents-tco/kubeconfig/gke_<project>_<zone>_<cluster>.yaml
 
 # watch it live
 kubectl -n agent-sim port-forward svc/autosuspender 8080 &
@@ -115,11 +126,37 @@ open http://localhost:8080/
 kubectl -n agent-sim logs -f job/agentsim
 
 ./50-collect.sh                 # run.log + occupancy.csv + report -> results/<ts>/
-./90-teardown.sh                # delete the cluster (add --bucket for the bucket)
+./90-teardown.sh                # delete the cluster (add --bucket for the buckets and their IAM bindings)
 ```
 
+### What the install needs from Substrate v1
+
+The stages follow substrate-gke's current flow (its `docs/manual-gke-setup.md`):
+`setup-gcp` lives in the substrate-gke repo, and `ate-setup` replaced
+`hack/install-ate.sh`. Substrate v1 also authenticates and authorizes every
+caller, so the harness's pods (`agent-sim/default`, SPIFFE ID
+`spiffe://cluster.local/ns/agent-sim/sa/default`) are admitted at three doors:
+
+| Door | Setting | Where |
+|---|---|---|
+| actor router (HTTPS, mutual TLS, client allowlist) | `ATE_INGRESS_ALLOWED_SPIFFE_IDS` | stage 2, install time |
+| API authorization | `ATE_API_AUTHZ_BOOTSTRAP_OWNERS` | stage 2, install time |
+| API NetworkPolicy | namespace label `ate.dev/api-access=true` | stage 2 and 4 |
+
+A cluster whose Substrate was installed some other way (by hand, or by
+substrate-gke's installer) does not admit the harness; `run.sh` and the TUI
+detect that and rerun stage 2, which **replaces** the allowlist and owners
+with the defaults plus the harness. Set the two variables yourself to keep
+other clients.
+
+`LIFECYCLE_MODE=pause` no longer calls `PauseActor` (removed upstream): it is
+`SuspendActor` in asynchronous durability mode, `suspend` is the synchronous
+mode. `SUSPEND_MODE=sync|async` is the same choice for the autosuspender.
+
 Experiment knobs (environment overrides, defaults in `lib.sh`):
-`SANDBOX_CLASS` (gvisor|microvm), `GVISOR_NODE_MACHINE_TYPE`, `NODE_COUNT`,
+`SANDBOX_CLASS` (gvisor|microvm), `NODE_MACHINE_TYPE`, `NODE_COUNT`,
+`CLUSTER_VERSION`/`RELEASE_CHANNEL` (1.37 / rapid), `SEPARATE_SYSTEM_NODES`,
+`KO_DOCKER_REPO`, `WORKER_MEMORY`, `ACTOR_CPU`,
 `WORKER_COUNT`, `AGENTS`, `COMPRESS`, `DURATION`, `IDLE_TIMEOUT`,
 `PRICE_MODEL`, `PEAK_MODEL`/`PEAK_VALUE`, and for load-test
 `LOAD_TEST`/`WAVE_START`/`WAVE_STEP`/`WAVE_INTERVAL` plus starvation gates

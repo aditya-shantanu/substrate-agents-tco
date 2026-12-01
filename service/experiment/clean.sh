@@ -7,6 +7,7 @@
 # cluster: every step tolerates absence. Called by 40-deploy-experiment.sh;
 # also usable standalone.
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+require_kube
 
 ATESPACE="${ATESPACE:-agents-sim}"
 
@@ -36,18 +37,16 @@ if kubectl -n agent-sim get svc autosuspender >/dev/null 2>&1; then
 fi
 
 if [[ "${purged}" != true ]]; then
-  KATE=/tmp/kubectl-ate-clean
-  if [[ ! -x "${KATE}" ]]; then
-    echo "  building kubectl-ate (first time only)..."
-    (cd "${SUBSTRATE_REPO}" && go build -o "${KATE}" ./cmd/kubectl-ate)
-  fi
+  # Built from SUBSTRATE_REPO's current commit (lib.sh): a kubectl-ate from
+  # before the v1 API cannot talk to this server.
+  KATE="$(kubectl_ate)"
   list_actors() { "${KATE}" get actors -a "${ATESPACE}" 2>/dev/null | awk 'NR>1{print $2}'; }
   deadline=$((SECONDS + 180))
   while :; do
     actors=$(list_actors)
     [[ -z "${actors}" ]] && break
     printf '%s\n' ${actors} | xargs -P 8 -I{} \
-      "${KATE}" delete actor {} -a "${ATESPACE}" --any-state >/dev/null 2>&1 || true
+      "${KATE}" delete actor {} -a "${ATESPACE}" >/dev/null 2>&1 || true
     if (( SECONDS > deadline )); then
       echo "WARNING: some actors still draining after 180s:" >&2
       list_actors >&2
@@ -58,10 +57,12 @@ if [[ "${purged}" != true ]]; then
   echo "  actors purged"
 fi
 
-# 3. Old snapshots: actors are gone, so their objects are orphans. Removing
-#    them keeps the per-run snapshot-size measurement honest.
+# 3. Old snapshots. Deleting an actor now collects its own prefix
+#    (<location>/atespaces/<atespace>/actors/<uid>/), so this only sweeps what
+#    a failed delete left behind — stale objects would inflate the per-run
+#    snapshot-size measurement. Golden snapshots live under tags/, untouched.
 gcloud storage rm -r \
-  "gs://${BUCKET_NAME}/benchmark-workloads/glutton/atespaces/${ATESPACE}/**" \
+  "${SNAPSHOT_LOCATION}atespaces/${ATESPACE}/actors/**" \
   --project "${PROJECT_ID}" >/dev/null 2>&1 || true
 echo "  stale snapshots removed"
 

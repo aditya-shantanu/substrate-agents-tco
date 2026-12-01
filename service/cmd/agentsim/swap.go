@@ -23,7 +23,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/agent-substrate/substrate/pkg/proto/ateapipb"
+	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -491,7 +491,7 @@ func (s *sim) swapWake(ctx context.Context, id int, kind string) error {
 	return err
 }
 
-// swapPark is the park half: SuspendActor or PauseActor per --lifecycle-mode,
+// swapPark is the park half: SuspendActor (sync or async per --lifecycle-mode),
 // retried on transient control-plane conflicts; returns the call's wall ms.
 func (s *sim) swapPark(ctx context.Context, id int) (float64, error) {
 	ref := &ateapipb.ObjectRef{Atespace: s.cfg.atespace, Name: actorName(id)}
