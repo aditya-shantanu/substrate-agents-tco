@@ -12,7 +12,10 @@ command -v freeze >/dev/null || {
 
 cd "${ROOT}/service" && go run ./cmd/tco screenshots "${ROOT}/assets/screenshots"
 for f in "${ROOT}"/assets/screenshots/*.ans; do
-  freeze --execute "cat $f" --window -o "${f%.ans}.svg" </dev/null
+  # Feed the capture on stdin, not via --execute "cat $f": --execute runs the
+  # command under a pty and races its reader against it, which can emit a
+  # vertically truncated frame (substrate-gke's Makefile documents the same).
+  freeze --window -o "${f%.ans}.svg" < "$f"
   rm "$f"
   echo "rendered ${f%.ans}.svg"
 done
